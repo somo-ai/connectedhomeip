@@ -19,6 +19,9 @@
 #include <lib/support/CodeUtils.h>
 #include <lib/support/logging/CHIPLogging.h>
 #include <platform/ESP32/ChipDeviceScanner.h>
+#include "esp_log.h"
+
+static const char * SCAN_TAG = "MatterScan";
 
 #define CHIPoBLE_SERVICE_UUID 0xFFF6
 
@@ -58,6 +61,9 @@ void ChipDeviceScanner::ReportDevice(const uint8_t * adv_data, size_t adv_data_l
         chip::Ble::ChipBLEDeviceIdentificationInfo deviceInfo;
         if (NimbleGetChipDeviceInfo(field, deviceInfo))
         {
+            ESP_LOGW(SCAN_TAG, "Matter device found! disc=%u vendor=0x%04X product=0x%04X addr=%s",
+                     deviceInfo.GetDeviceDiscriminator(), deviceInfo.GetVendorId(), deviceInfo.GetProductId(),
+                     addr_str(addr.val));
             mDelegate->OnDeviceScanned(addr, deviceInfo);
             return;
         }
@@ -80,7 +86,17 @@ int ChipDeviceScanner::OnBleCentralEvent(struct ble_gap_event * event, void * ar
     switch (event->type)
     {
     case BLE_GAP_EVENT_DISC_COMPLETE: {
+        ESP_LOGW(SCAN_TAG, "BLE_GAP_EVENT_DISC_COMPLETE — scan finished (reason=%d, wasScanning=%d)",
+                 event->disc_complete.reason, scanner->mIsScanning);
+        // mIsScanning is cleared by StopScan() BEFORE calling ble_gap_disc_cancel(),
+        // so if it's still true here, this is a natural timeout (not a manual cancel).
+        // In that case we must call OnScanComplete() so that OnConnectionError(TIMEOUT)
+        // fires and mDeviceInPASEEstablishment is released.
+        bool wasNaturalTimeout = scanner->mIsScanning;
         scanner->mIsScanning = false;
+        if (wasNaturalTimeout) {
+            scanner->mDelegate->OnScanComplete();
+        }
         return 0;
     }
 
@@ -139,13 +155,17 @@ CHIP_ERROR ChipDeviceScanner::StopScan()
 {
     VerifyOrReturnError(mIsScanning, CHIP_NO_ERROR);
 
+    // Clear mIsScanning BEFORE calling ble_gap_disc_cancel() so that the
+    // BLE_GAP_EVENT_DISC_COMPLETE handler (triggered inline by ble_gap_disc_cancel)
+    // knows this is a manual cancel and won't double-call OnScanComplete().
+    mIsScanning = false;
+
     int rc = ble_gap_disc_cancel();
     if (rc != 0)
     {
         ChipLogError(DeviceLayer, "ble_gap_disc_cancel failed: %d", rc);
         return CHIP_ERROR_INTERNAL;
     }
-    mIsScanning = false;
     mDelegate->OnScanComplete();
     return CHIP_NO_ERROR;
 }

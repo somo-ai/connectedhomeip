@@ -186,9 +186,12 @@ void BLEManagerImpl::ConnectDevice(const ble_addr_t & addr, uint16_t timeout)
     int rc;
     uint8_t ownAddrType;
 
+    ESP_LOGW("MatterBLE", "ConnectDevice: addr=%s timeout=%u", addr_str(addr.val), timeout);
+
     rc = ble_hs_id_infer_auto(0, &ownAddrType);
     if (rc != 0)
     {
+        ESP_LOGE("MatterBLE", "ble_hs_id_infer_auto FAILED rc=%d", rc);
         ChipLogError(Ble, "Failed to infer own address type rc=%d", rc);
         return;
     }
@@ -196,7 +199,12 @@ void BLEManagerImpl::ConnectDevice(const ble_addr_t & addr, uint16_t timeout)
     rc = ble_gap_connect(ownAddrType, &addr, (timeout * 1000), NULL, ble_svr_gap_event, NULL);
     if (rc != 0)
     {
+        ESP_LOGE("MatterBLE", "ble_gap_connect FAILED rc=%d", rc);
         ChipLogError(Ble, "Failed to connect to rc=%d", rc);
+    }
+    else
+    {
+        ESP_LOGW("MatterBLE", "ble_gap_connect OK — waiting for GAP connect event");
     }
 }
 #endif
@@ -654,6 +662,12 @@ CHIP_ERROR BLEManagerImpl::SendWriteRequest(BLE_CONNECTION_OBJECT conId, const C
     int rc;
     const struct peer * peer = peer_find(conId);
 
+    if (peer == nullptr)
+    {
+        ESP_LOGE("MatterBLE", "SendWriteRequest: peer_find(%d) returned NULL — connection already closed", conId);
+        return BLE_ERROR_GATT_WRITE_FAILED;
+    }
+
     chr = peer_chr_find_uuid(peer, (ble_uuid_t *) (&ShortUUID_CHIPoBLEService), (ble_uuid_t *) (&UUID128_CHIPoBLEChar_RX));
     if (chr == nullptr)
     {
@@ -762,6 +776,14 @@ void BLEManagerImpl::DriveBLEState(void)
             vTaskDelay(500 / portTICK_PERIOD_MS);
         }
     }
+
+    // Controller-only mode: never advertise as a peripheral.
+    // Prevents 0xac dual-role collision when the C6 scans as BLE central to
+    // commission a device — the target would see the C6's advertisement and
+    // connect back, creating two connections on conn_handle 0.
+#if defined(CONFIG_ESP_MATTER_CONTROLLER_ENABLE) && !defined(CONFIG_ESP_MATTER_ENABLE_MATTER_SERVER)
+    mFlags.Clear(Flags::kAdvertisingEnabled);
+#endif
 
     // If the application has enabled CHIPoBLE and BLE advertising...
     if (mServiceMode == ConnectivityManager::kCHIPoBLEServiceMode_Enabled &&
@@ -1630,6 +1652,8 @@ uint16_t BLEManagerImpl::_NumConnections(void)
 #ifdef CONFIG_ENABLE_ESP32_BLE_CONTROLLER
 void BLEManagerImpl::HandleGAPConnectionFailed(struct ble_gap_event * gapEvent, CHIP_ERROR error)
 {
+    ESP_LOGE("MatterBLE", "HandleGAPConnectionFailed: connect.status=%d error=0x%08" PRIX32 " isCentral=%d",
+             gapEvent->connect.status, error.AsInteger(), sInstance.mIsCentral);
     ChipLogError(Ble, "BLE GAP connection failed; status:%d", gapEvent->connect.status);
     if (sInstance.mIsCentral)
     {
@@ -1642,13 +1666,16 @@ void BLEManagerImpl::HandleGAPConnectionFailed(struct ble_gap_event * gapEvent, 
 
 void BLEManagerImpl::OnGattDiscComplete(const struct peer * peer, int status, void * arg)
 {
+    ESP_LOGW("MatterBLE", "OnGattDiscComplete: status=%d conn_handle=%d", status, peer->conn_handle);
     if (status != 0)
     {
+        ESP_LOGE("MatterBLE", "GATT discovery FAILED status=%d — terminating connection", status);
         ChipLogError(Ble, "GATT discovery failed; status:%d", status);
         ble_gap_terminate(peer->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         return;
     }
 
+    ESP_LOGW("MatterBLE", "GATT discovery OK — posting kPlatformESP32BLECentralConnected event");
     ChipLogProgress(Ble, "GATT discovery complete status:%d conn_handle:%d", status, peer->conn_handle);
 
     ChipDeviceEvent event;
@@ -1659,6 +1686,10 @@ void BLEManagerImpl::OnGattDiscComplete(const struct peer * peer, int status, vo
 
 CHIP_ERROR BLEManagerImpl::HandleGAPCentralConnect(struct ble_gap_event * gapEvent)
 {
+    ESP_LOGW("MatterBLE", "HandleGAPCentralConnect: scanState=%d connect.status=%d conn_handle=%d",
+             static_cast<int>(mBLEScanConfig.mBleScanState), gapEvent->connect.status,
+             gapEvent->connect.conn_handle);
+
     if (BLEManagerImpl::mBLEScanConfig.mBleScanState == BleScanState::kConnecting)
     {
         if (gapEvent->connect.status == 0)
@@ -1666,31 +1697,40 @@ CHIP_ERROR BLEManagerImpl::HandleGAPCentralConnect(struct ble_gap_event * gapEve
             // Track the number of active GAP connections.
             mNumGAPCons++;
 
-            ChipLogProgress(DeviceLayer, "BLE GAP connection established (con %u)", gapEvent->connect.conn_handle);
+            ESP_LOGW("MatterBLE", "BLE GAP connection established (con %u, numGAPCons=%u)",
+                     gapEvent->connect.conn_handle, mNumGAPCons);
 
             // remember the peer
             int rc = peer_add(gapEvent->connect.conn_handle);
             if (rc != 0)
             {
+                ESP_LOGE("MatterBLE", "peer_add FAILED rc=%d for conn_handle=%d", rc, gapEvent->connect.conn_handle);
                 HandleGAPConnectionFailed(gapEvent, CHIP_ERROR_INTERNAL);
-                ChipLogError(DeviceLayer, "peer_add failed: %d", rc);
                 return CHIP_ERROR_INTERNAL;
             }
+            ESP_LOGW("MatterBLE", "peer_add OK");
 
             // Start the GATT discovery process
             rc = peer_disc_all(gapEvent->connect.conn_handle, OnGattDiscComplete, NULL);
             if (rc != 0)
             {
+                ESP_LOGE("MatterBLE", "peer_disc_all FAILED rc=%d for conn_handle=%d", rc, gapEvent->connect.conn_handle);
                 HandleGAPConnectionFailed(gapEvent, CHIP_ERROR_INTERNAL);
-                ChipLogError(DeviceLayer, "peer_disc_al failed: %d", rc);
                 return CHIP_ERROR_INTERNAL;
             }
+            ESP_LOGW("MatterBLE", "peer_disc_all OK — GATT discovery started");
         }
         else
         {
+            ESP_LOGE("MatterBLE", "GAP connect FAILED status=%d — connection not established", gapEvent->connect.status);
             HandleGAPConnectionFailed(gapEvent, CHIP_ERROR_INTERNAL);
             return CHIP_ERROR_INTERNAL;
         }
+    }
+    else
+    {
+        ESP_LOGW("MatterBLE", "HandleGAPCentralConnect: scanState=%d is NOT kConnecting(3), skipping central handling",
+                 static_cast<int>(mBLEScanConfig.mBleScanState));
     }
     return CHIP_NO_ERROR;
 }
@@ -1719,13 +1759,27 @@ CHIP_ERROR BLEManagerImpl::HandleGAPConnect(struct ble_gap_event * gapEvent)
 #ifdef CONFIG_ENABLE_ESP32_BLE_CONTROLLER
     int rc;
 
+    ESP_LOGW("MatterBLE", "HandleGAPConnect: conn_handle=%d status=%d isCentral=%d scanState=%d",
+             gapEvent->connect.conn_handle, gapEvent->connect.status,
+             mIsCentral, static_cast<int>(mBLEScanConfig.mBleScanState));
+
     rc = ble_gattc_exchange_mtu(gapEvent->connect.conn_handle, NULL, NULL);
-    if (rc != 0)
+    if (rc != 0 && rc != BLE_HS_EALREADY)
     {
+        ESP_LOGE("MatterBLE", "ble_gattc_exchange_mtu FAILED rc=%d", rc);
         return CHIP_ERROR_INTERNAL;
     }
+    if (rc == BLE_HS_EALREADY)
+    {
+        ESP_LOGW("MatterBLE", "MTU exchange already done (auto-negotiated by NimBLE), continuing");
+    }
 
-    return HandleGAPCentralConnect(gapEvent);
+    CHIP_ERROR centralErr = HandleGAPCentralConnect(gapEvent);
+    if (centralErr != CHIP_NO_ERROR)
+    {
+        ESP_LOGE("MatterBLE", "HandleGAPCentralConnect FAILED: 0x%08" PRIX32, centralErr.AsInteger());
+    }
+    return centralErr;
 #else
     return HandleGAPPeripheralConnect(gapEvent);
 #endif
@@ -1842,10 +1896,14 @@ int BLEManagerImpl::ble_svr_gap_event(struct ble_gap_event * event, void * arg)
 {
     CHIP_ERROR err = CHIP_NO_ERROR;
 
+    ESP_LOGW("MatterBLE", "ble_svr_gap_event: type=%d", event->type);
+
     switch (event->type)
     {
     case BLE_GAP_EVENT_CONNECT:
         /* A new connection was established or a connection attempt failed */
+        ESP_LOGW("MatterBLE", "GAP_EVENT_CONNECT: conn_handle=%d status=%d",
+                 event->connect.conn_handle, event->connect.status);
         err = sInstance.HandleGAPConnect(event);
         SuccessOrExit(err);
         break;
@@ -2067,22 +2125,34 @@ CHIP_ERROR BLEManagerImpl::ConfigureBle(uint32_t aAdapterId, bool aIsCentral)
 
 void BLEManagerImpl::OnDeviceScanned(const ble_addr_t & addr, const chip::Ble::ChipBLEDeviceIdentificationInfo & info)
 {
+    ESP_LOGW("MatterBLE", "OnDeviceScanned: scanState=%d advDisc=%u",
+             static_cast<int>(mBLEScanConfig.mBleScanState), info.GetDeviceDiscriminator());
 
     if (mBLEScanConfig.mBleScanState == BleScanState::kScanForDiscriminator)
     {
         if (!mBLEScanConfig.mDiscriminator.MatchesLongDiscriminator(info.GetDeviceDiscriminator()))
         {
+            ESP_LOGW("MatterBLE", "Discriminator MISMATCH: adv=%u expected=%s%u",
+                     info.GetDeviceDiscriminator(),
+                     mBLEScanConfig.mDiscriminator.IsShortDiscriminator() ? "short:" : "long:",
+                     mBLEScanConfig.mDiscriminator.IsShortDiscriminator()
+                         ? (unsigned)mBLEScanConfig.mDiscriminator.GetShortValue()
+                         : (unsigned)mBLEScanConfig.mDiscriminator.GetLongValue());
             ChipLogProgress(Ble, "Discriminator did not match");
             return;
         }
+        ESP_LOGW("MatterBLE", "Discriminator MATCH! disc=%u — initiating connection", info.GetDeviceDiscriminator());
         ChipLogProgress(Ble, "Device Discriminator match. Attempting to connect");
     }
     else if (mBLEScanConfig.mBleScanState == BleScanState::kScanForAddress)
     {
+        ESP_LOGW("MatterBLE", "Address match — initiating connection");
         ChipLogProgress(Ble, "Device Address match. Attempting to connect");
     }
     else
     {
+        ESP_LOGW("MatterBLE", "OnDeviceScanned called with unexpected scanState=%d, ignoring",
+                 static_cast<int>(mBLEScanConfig.mBleScanState));
         ChipLogProgress(Ble, "Unknown discovery type. Ignoring");
     }
 
@@ -2101,16 +2171,28 @@ void BLEManagerImpl::OnScanComplete()
     if (mBLEScanConfig.mBleScanState != BleScanState::kScanForDiscriminator &&
         mBLEScanConfig.mBleScanState != BleScanState::kScanForAddress)
     {
+        ESP_LOGI("MatterBLE", "OnScanComplete: not in active scan state (%d), ignoring",
+                 static_cast<int>(mBLEScanConfig.mBleScanState));
         ChipLogProgress(Ble, "Scan complete notification without an active scan");
         return;
     }
 
+    ESP_LOGE("MatterBLE", "BLE scan TIMEOUT — no matching device connected (scanState=%d)",
+             static_cast<int>(mBLEScanConfig.mBleScanState));
     BleConnectionDelegate::OnConnectionError(mBLEScanConfig.mAppState, CHIP_ERROR_TIMEOUT);
     mBLEScanConfig.mBleScanState = BleScanState::kNotScanning;
 }
 
 void BLEManagerImpl::InitiateScan(BleScanState scanType)
 {
+    ESP_LOGW("MatterBLE", "InitiateScan: scanType=%d discriminator=%s%u mBLEScanConfig=%p",
+             static_cast<int>(scanType),
+             mBLEScanConfig.mDiscriminator.IsShortDiscriminator() ? "short:" : "long:",
+             mBLEScanConfig.mDiscriminator.IsShortDiscriminator()
+                 ? (unsigned)mBLEScanConfig.mDiscriminator.GetShortValue()
+                 : (unsigned)mBLEScanConfig.mDiscriminator.GetLongValue(),
+             &mBLEScanConfig);
+
     DriveBLEState();
 
     // Check for a valid scan type
@@ -2160,6 +2242,13 @@ void BLEManagerImpl::NewConnection(BleLayer * bleLayer, void * appState, const S
 {
     mBLEScanConfig.mDiscriminator = connDiscriminator;
     mBLEScanConfig.mAppState      = appState;
+
+    ESP_LOGW("MatterBLE", "NewConnection: discriminator=%s%u stored at mBLEScanConfig=%p",
+             connDiscriminator.IsShortDiscriminator() ? "short:" : "long:",
+             connDiscriminator.IsShortDiscriminator()
+                 ? (unsigned)connDiscriminator.GetShortValue()
+                 : (unsigned)connDiscriminator.GetLongValue(),
+             &mBLEScanConfig);
 
     // Initiate async scan
     PlatformMgr().ScheduleWork(InitiateScan, static_cast<intptr_t>(BleScanState::kScanForDiscriminator));
