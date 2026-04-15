@@ -36,6 +36,7 @@
 
 #ifdef CONFIG_ENABLE_ESP32_BLE_CONTROLLER
 #include <platform/ESP32/BLEManagerImpl.h>
+#include <platform/ESP32/ChipDeviceScanner.h>
 #endif // CONFIG_ENABLE_ESP32_BLE_CONTROLLER
 
 #include <platform/internal/BLEManager.h>
@@ -2256,7 +2257,34 @@ void BLEManagerImpl::NewConnection(BleLayer * bleLayer, void * appState, const S
 
 CHIP_ERROR BLEManagerImpl::CancelConnection()
 {
-    return CHIP_ERROR_NOT_IMPLEMENTED;
+    // Stop BLE scan if running
+    auto & scanner = Internal::ChipDeviceScanner::GetInstance();
+    if (scanner.mIsScanning)
+    {
+        scanner.StopScan();
+        ChipLogProgress(DeviceLayer, "CancelConnection: BLE scan stopped");
+    }
+
+    // Terminate any active BLE connection to the commissioning peer
+    // ble_gap_conn_find iterates all connections; we terminate all central connections.
+    struct ble_gap_conn_desc desc;
+    for (uint16_t handle = 0; handle <= BLE_HCI_LE_CONN_HANDLE_MAX; handle++)
+    {
+        if (ble_gap_conn_find(handle, &desc) == 0)
+        {
+            // Only terminate connections where we are the central (master role)
+            if (desc.role == BLE_GAP_ROLE_MASTER)
+            {
+                ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+                ChipLogProgress(DeviceLayer, "CancelConnection: terminated BLE conn_handle=%d", handle);
+            }
+        }
+    }
+
+    // Reset scan state
+    mBLEScanConfig.mBleScanState = BleScanState::kNotScanning;
+
+    return CHIP_NO_ERROR;
 }
 #endif
 
